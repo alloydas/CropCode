@@ -26,8 +26,43 @@ Conversion of one stop:
   truth    the centre plant's height and leaf count from the row table. The files carry no per-leaf recipe.
   occ      the share of the target's own visible points that its neighbours hide (as RowDataset's occ_frac,
            measured on points instead of pixels).
+
+source='rows3000' (2026-11-13 upload, the E10 data from then on; unzipped to ROWS3000/<species>/{png,pcd,csv}):
+3000 rows of 20 mixed plants per species (maize: the 520 scanned plants, each the middle plant ~104 times; sorghum:
+52 scans x 4 tilted copies `<scan>_t1..t4`), 18 camera stops per row, one full-height photo per stop. Differences
+from the first upload, all handled here:
+  meta     no per-row tables: each PCD header carries plant_id, middle_plant (the target's label), camera height,
+           hfov and image size (`# seed=..; row=..; ...` comment line; index.csv caches them, build_index_3000).
+  camera   level, principal point at the image centre, square pixels, fx = (W / 2) / tan(hfov / 2); checked:
+           >= 99.7 % of the PCD's points project onto plant pixels.
+  photo    opaque black background (no whitening; the window is padded with black).
+  truth    height = vertical extent of the middle plant's points (the full set frames the whole middle plant;
+           maize 0055 1.199 m vs 1.201 m in the first upload's table, sorghum d1_195039 4.19 vs 4.19 m);
+           maize leaf count = lines of the stop's leaf CSV (per-leaf length, width, zenith, azimuth, internode,
+           twist, curvature, stem diameter are in it too); sorghum has no leaf data.
+  leaves   maize only: info['leaf_raw'] = (n_leaves, 4) per-leaf truth from the stop's CSV, ordered by leaf number
+           (1 = lowest = recipe leaf token 1), columns LEAF_TRUTH_FIELDS = the recipe's v2 leaf fields with the same
+           meaning (distance <- internode_dist_m, leafLength <- leaf_length_m, leafWidth <- leaf_width_m,
+           avgCurvature <- curvature_1pm); info['leaf_zenith'] = zenith_deg, scored only as an exploratory
+           correlation with leafAngle (the generator's leafAngle spans -50..104 deg, so it is not the same angle).
+           Not usable: azimuth (real leaves drift round the stalk instead of alternating 180 deg +- 15, and it
+           includes the row rotation), droopiness (no CSV column), twist and stem diameter (no v2 field).
+  plant    info['plant'] = the scan (plant_id without a `_t<k>` tilt suffix), the unit of the train/test split and of
+           the bootstrap (a plant appears in many rows, as the middle plant and as a neighbour).
 """
-import csv, pathlib
+# source='field1000' (2026-11-15 upload, data/{Maize,Sorghum}_Field_1000, the whole-plant photos unzipped to
+# FIELD1000/<species>/{png,pcd,csv}): 1000 rows per species of 20 plants plus 2 back rows (30 / 60 in behind; in the photo
+# only, not in the PCD), ring light, level camera ~1.1 m away, hfov ~72-75 deg, portrait photos ~2.7k x 3.6k px that
+# frame every front plant. Maize: the 520 scanned plants; sorghum: 51 scans + 306 replicas (`<scan>_rNN`, 1.5-2.0 m).
+# Same PCD header and fields as rows3000. Differences, handled here:
+#   csv      every front plant in view (plant_number, is_middle_plant); the truth and the leaf count use the middle
+#            plant's rows only. SORGHUM NOW HAS PER-LEAF PARAMETERS too (same columns as maize).
+#   window   'plant': a square around the middle plant's own extent in the photo (all its points, hidden ones too),
+#            8 % margin, so the target fills the 224 input as in the synthetic rows; training crops (zoom_aug) scale
+#            it by U(0.85, 1.15) and shift its centre by up to 8 % of the side.
+#   plant    the split unit is the SCAN: sorghum replicas map to their scan through design/field_design_sorghum_3000.csv
+#            (plant_id -> `<scan>_rNN`); maize plant ids are the scans.
+import csv, os, pathlib, re
 import numpy as np, torch
 from PIL import Image
 from torchvision import transforms
@@ -57,6 +92,94 @@ SPECIES = {
 }
 
 
+ROWS3000 = ROOT / 'e10_rows_3000'
+FIELD1000 = ROOT / 'e10_field_1000'
+ROWS_ROOT = {'rows3000': ROWS3000, 'field1000': FIELD1000}
+FIELD_DESIGN = {'sorghum': pathlib.Path('data/Sorghum_Field_1000/design/field_design_sorghum_3000.csv')}
+LEAF_TRUTH_COLS = ('internode_dist_m', 'leaf_length_m', 'leaf_width_m', 'curvature_1pm')
+LEAF_TRUTH_FIELDS = ('distance', 'leafLength', 'leafWidth', 'avgCurvature')     # maize v2 leaf fields, same order
+
+
+def middle_leaf_rows(path):
+    """the middle plant's leaf rows of a stop's CSV, one per leaf number. field1000 CSVs list every front plant, and
+    1.3 % of the sorghum rows (853 of 6,076 stops) are blank duplicates of a leaf number (length / width / zenith /
+    azimuth / internode empty): those are dropped."""
+    rows = list(csv.DictReader(open(path)))
+    if rows and 'is_middle_plant' in rows[0]:
+        rows = [r for r in rows if r['is_middle_plant'] == '1']
+    out = {}
+    for r in rows:
+        if r.get('leaf_length_m', 'x') != '' and r['leaf'] not in out: out[r['leaf']] = r
+    return sorted(out.values(), key=lambda r: int(r['leaf']))
+
+
+def read_leaf_csv(path, len_scale=1.0):
+    """-> (n, 4) truth in LEAF_TRUTH_FIELDS order, (n,) zenith; rows sorted by leaf number. len_scale multiplies the
+    leaf length (field1000 sorghum: the 51 original scans' CSV lengths are those of the unscaled scan, see the index)."""
+    rows = middle_leaf_rows(path)
+    a = np.array([[float(r[c]) for c in LEAF_TRUTH_COLS] for r in rows], np.float32).reshape(-1, len(LEAF_TRUTH_COLS))
+    a[:, LEAF_TRUTH_COLS.index('leaf_length_m')] *= np.float32(len_scale)
+    return a, np.array([float(r['zenith_deg']) for r in rows], np.float32)
+_META_KEYS = ('row', 'stop', 'plant_id', 'middle_plant', 'camera_height_m', 'hfov_deg', 'image_px')
+
+
+def scan_id(plant_id):
+    """'d1_195039_t4' -> 'd1_195039' (the four tilted copies of one scan); maize ids are returned unchanged."""
+    import re
+    return re.sub(r'_t\d+$', '', str(plant_id))
+
+
+def _pcd_meta(path):
+    with open(path, 'rb') as fh:
+        head = fh.read(4096).decode('ascii', 'replace')
+    line = next(l for l in head.splitlines() if l.startswith('# seed='))
+    kv = dict(x.strip().split('=', 1) for x in line[1:].split(';') if '=' in x)
+    return {k: kv[k] for k in _META_KEYS}
+
+
+def plant_scans(species, source):
+    """plant_id -> scan (the split unit)"""
+    if source == 'field1000' and species in FIELD_DESIGN:
+        return {r['plant_id']: re.sub(r'_r\d+$', '', r['plant']) for r in csv.DictReader(open(FIELD_DESIGN[species]))}
+    return {}
+
+
+def build_index_3000(species, workers=16, source='rows3000'):
+    """One pass over the PCD headers (4 KB each) -> <root>/<species>/index.csv, plus the middle plant's leaf counts
+    and its scan (the split unit)."""
+    from concurrent.futures import ThreadPoolExecutor
+    base = ROWS_ROOT[source] / species
+    scans = plant_scans(species, source)
+    design = ({r['plant_id']: r for r in csv.DictReader(open(FIELD_DESIGN[species]))}
+              if source == 'field1000' and species in FIELD_DESIGN else None)
+    names = sorted(f[:-4] for f in os.listdir(base / 'pcd') if f.endswith('.pcd'))
+    def one(n):
+        m = _pcd_meta(base / 'pcd' / f'{n}.pcd'); m['name'] = n
+        m['png_ok'] = int((base / 'png' / f'{n}.png').exists())
+        c = base / 'csv' / f'{n}.csv'
+        rr = middle_leaf_rows(c) if c.exists() else []
+        m['leaves'] = len(rr) if c.exists() else -1
+        # field1000 sorghum: the CSV leaf lengths of the 51 ORIGINAL scans (no _rNN) are the unscaled scan's (1.8-5.2x
+        # the design's mean leaf length; widths and internodes are scaled); rescale to the design mean. Replicas: 1.
+        m['len_scale'] = 1.0
+        if design and rr and m['plant_id'] in design:
+            ratio = float(design[m['plant_id']]['mean_leaf_length_m']) / float(np.mean([float(r['leaf_length_m']) for r in rr]))
+            if abs(np.log(ratio)) > 0.05: m['len_scale'] = round(ratio, 5)
+        m['scan'] = scans.get(m['plant_id'], scan_id(m['plant_id']))
+        return m
+    with ThreadPoolExecutor(workers) as ex:
+        rows = list(ex.map(one, names, chunksize=64))
+    out = base / 'index.csv'; tmp = out.with_suffix('.csv.tmp')
+    with open(tmp, 'w', newline='') as fh:
+        w = csv.DictWriter(fh, fieldnames=['name', *_META_KEYS, 'leaves', 'scan', 'len_scale', 'png_ok']); w.writeheader(); w.writerows(rows)
+    os.replace(tmp, out)
+    return out
+
+
+def load_index_3000(species, source='rows3000'):
+    return list(csv.DictReader(open(ROWS_ROOT[source] / species / 'index.csv')))
+
+
 def row_id(d):
     """'row_0001_seed1' -> '0001'; 'row_d1_156248_seed1' -> 'd1_156248'"""
     return d.name[len('row_'):].rsplit('_seed', 1)[0]
@@ -81,14 +204,35 @@ def subsample(pts, k, rng):
 
 class RealRowDataset(torch.utils.data.Dataset):
     def __init__(self, layouts=('parallel', 'perpendicular'), rows=None, stops=None, seed=0, with_targets=False,
-                 species='maize', rgb_gain=None):
+                 species='maize', rgb_gain=None, source='rows2026', plants=None, sorghum_window='zoom', zoom_aug=False):
         # with_targets: also return the centre plant's own depth image (all its points, splatted alone), the
         # depth target of the real-row fine-tune (train_real_rows.py). Off = the E10 evaluation's items, unchanged.
         # rgb_gain: multiply the colour channels by this (sorghum: the run's rgb_brighten_gain); None = as on disk.
         self.seed, self.items, self._tables, self.with_targets = seed, [], {}, with_targets
         self.species, self.sp, self.rgb_gain = species, SPECIES[species], rgb_gain
         rows = None if rows is None else {(f'{int(r):04d}' if str(r).isdigit() else str(r)) for r in rows}
-        for layout in layouts:
+        self.source = source
+        # rows3000 sorghum: 'zoom' = a square window of side min(H, 3 W) centred on the middle plant's leaves (the zoom of the
+        # review page, maize-like proportions; user, 2026-11-13: "use this zoomed data for finetuning and zeroshot");
+        # 'full' = the whole strip as a square (the first-upload convention).
+        self.sorghum_window = sorghum_window if (source == 'rows3000' and species == 'sorghum') else None
+        self.field = source == 'field1000'                 # 'plant' window for both species
+        # training augmentation (user: "also augment by zoomed cropped part"): a random zoomed crop per item and epoch,
+        # side x U(0.75, 1.25) of the zoom window, centre anywhere between the 10th and 90th percentile of the middle
+        # plant's leaves (image rows), +-10 % of the photo width sideways. The rng is the item's (seed changes per epoch).
+        self.zoom_aug = bool(zoom_aug) and (self.sorghum_window == 'zoom' or self.field)
+        if source in ROWS_ROOT:                     # plants = scan ids to keep; rows = row numbers
+            plants = None if plants is None else {str(p) for p in plants}
+            for m in load_index_3000(species, source):
+                if not int(m['png_ok']):
+                    continue
+                rid, stop = f"{int(m['row']):04d}", int(m['stop'])
+                if (rows is not None and rid not in rows) or (stops is not None and stop not in stops) or \
+                   (plants is not None and m.get('scan', scan_id(m['plant_id'])) not in plants):
+                    continue
+                self.items.append((source, str(ROWS_ROOT[source] / species), rid, stop, m))
+            layouts = [source]
+        for layout in (layouts if source == 'rows2026' else ()):
             for d in sorted(self.sp['layouts'][layout].glob('row_*_seed1')):
                 rid = row_id(d)
                 if rows is not None and rid not in rows:
@@ -104,7 +248,7 @@ class RealRowDataset(torch.utils.data.Dataset):
                         self.items.append((layout, str(d), rid, int(f['frame'])))
         self.tf = transforms.Compose([transforms.Resize((IMG, IMG)), transforms.ToTensor(),
                                       transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
-        print(f'real {species} rows: {len(self.items)} stops from {len({(i[0], i[2]) for i in self.items})} rows, layouts {list(layouts)}')
+        print(f'real {species} rows ({source}): {len(self.items)} stops from {len({(i[0], i[2]) for i in self.items})} rows, layouts {list(layouts)}')
 
     def __len__(self):
         return len(self.items)
@@ -117,29 +261,63 @@ class RealRowDataset(torch.utils.data.Dataset):
         return self._tables[d]
 
     def __getitem__(self, idx):
-        layout, d, rid, stop = self.items[idx]
+        layout, d, rid, stop = self.items[idx][:4]
         rng = np.random.default_rng(self.seed * 1000003 + idx)
-        frames, plants = self._table(d, rid)
-        f = frames[stop - 1]
-        fx, fy, cx, cy = (float(f[k]) for k in ('fx', 'fy', 'cx', 'cy'))
+        if self.source in ROWS_ROOT:
+            m = self.items[idx][4]
+            W_, H_ = (int(v) for v in m['image_px'].split('x'))
+            fx = fy = (W_ / 2) / np.tan(np.radians(float(m['hfov_deg']) / 2)); cx, cy = (W_ - 1) / 2, (H_ - 1) / 2
+            f = dict(photo=f"png/{m['name']}.png", pcd=f"pcd/{m['name']}.pcd", height_px=H_, camera_height_m=m['camera_height_m'])
+            target, plant, leaves, white_bg = int(m['middle_plant']), m.get('scan') or scan_id(m['plant_id']), int(m['leaves']), False
+            c = pathlib.Path(d) / 'csv' / f"{m['name']}.csv"
+            leaf_raw, leaf_zen = read_leaf_csv(c, float(m.get('len_scale') or 1.0)) if c.exists() else (None, None)
+        else:
+            frames, plants = self._table(d, rid)
+            f = frames[stop - 1]
+            fx, fy, cx, cy = (float(f[k]) for k in ('fx', 'fy', 'cx', 'cy'))
+            xs = np.array([float(p['x_m']) for p in plants])
+            tp = plants[int(np.argmin(np.abs(xs - float(f['camera_x_m']))))]  # the plant on the optical axis
+            target, plant, leaves, white_bg = int(tp['plant_number']), rid, int(tp.get('leaves') or -1), True
+            leaf_raw = leaf_zen = None
         if self.sp['window'] == 'fov40':
             half = np.tan(np.radians(FOV_DEG / 2)) * fx                  # window half-width in image pixels
         else:
             half = max(cy, float(f['height_px']) - cy)                   # the full vertical extent, as a square
-        xs = np.array([float(p['x_m']) for p in plants])
-        tp = plants[int(np.argmin(np.abs(xs - float(f['camera_x_m']))))]  # the plant on the optical axis
-        target = int(tp['plant_number'])
 
         P = read_pcd(pathlib.Path(d) / f['pcd'])
         X = np.stack([P['x'], P['y'], P['z']], 1).astype(np.float64)
         lab = P['label'].astype(np.int64)
+        if self.source in ROWS_ROOT:                                      # level camera: y is vertical (down)
+            yt = X[lab == target, 1]; height = float(yt.max() - yt.min()) if len(yt) else float('nan')
+        else:
+            height = float(tp['height_m'])
         z = X[:, 2]; u = cx + fx * X[:, 0] / z; v = cy + fy * X[:, 1] / z
-        win = (z > 0) & (np.abs(u - cx) <= half) & (np.abs(v - cy) <= half)
+        wx, wy = cx, cy                                                   # the window's centre in the image
+        if self.sorghum_window == 'zoom':
+            Wp, Hp = (int(q) for q in self.items[idx][4]['image_px'].split('x'))
+            half = min(Hp, 3 * Wp) / 2
+            leaf = (lab == target) & (z > 0) & ((P['part'] == 2) if 'part' in P.dtype.names else True)
+            vm = float(np.median(v[leaf])) if leaf.any() else cy
+            if self.zoom_aug:
+                zr = np.random.default_rng(self.seed * 7919 + idx * 104729 + 17)       # its own stream: the cloud subsample is unchanged
+                half = min(Hp / 2, half * zr.uniform(0.75, 1.25))
+                if leaf.any():
+                    q10, q90 = np.percentile(v[leaf], [10, 90]); vm = float(zr.uniform(q10, q90))
+                wx = cx + zr.uniform(-0.1, 0.1) * Wp
+            wy = float(np.clip(vm, half - 0.5, Hp - 0.5 - half))
+        if self.field:                                                    # 'plant': a square around the middle plant
+            tp_ = (lab == target) & (z > 0)
+            u0, u1, v0, v1 = u[tp_].min(), u[tp_].max(), v[tp_].min(), v[tp_].max()
+            half = 0.5 * max(u1 - u0, v1 - v0) * 1.08; wx, wy = (u0 + u1) / 2, (v0 + v1) / 2
+            if self.zoom_aug:
+                zr = np.random.default_rng(self.seed * 7919 + idx * 104729 + 17)
+                half *= zr.uniform(0.85, 1.15); wx += zr.uniform(-0.08, 0.08) * 2 * half; wy += zr.uniform(-0.08, 0.08) * 2 * half
+        win = (z > 0) & (np.abs(u - wx) <= half) & (np.abs(v - wy) <= half)
 
         def visible(mask, res):
             idx_ = np.flatnonzero(mask)
-            ui = np.clip(((u[idx_] - (cx - half)) / (2 * half) * res).astype(np.int64), 0, res - 1)
-            vi = np.clip(((v[idx_] - (cy - half)) / (2 * half) * res).astype(np.int64), 0, res - 1)
+            ui = np.clip(((u[idx_] - (wx - half)) / (2 * half) * res).astype(np.int64), 0, res - 1)
+            vi = np.clip(((v[idx_] - (wy - half)) / (2 * half) * res).astype(np.int64), 0, res - 1)
             zb = np.full((res, res), np.inf); np.minimum.at(zb, (vi, ui), z[idx_])
             vis = np.zeros(len(z), bool); vis[idx_] = z[idx_] <= zb[vi, ui] + VIS_TOL
             return vis
@@ -158,7 +336,7 @@ class RealRowDataset(torch.utils.data.Dataset):
         # depth: the visible points splatted at 224^2 with a 2 x 2 footprint (near leaves are sampled more coarsely
         # than one pixel), then one-pixel holes filled from the 3 x 3 neighbourhood minimum
         def splat(sel):
-            uf = (u[sel] - (cx - half)) / (2 * half) * IMG; vf = (v[sel] - (cy - half)) / (2 * half) * IMG
+            uf = (u[sel] - (wx - half)) / (2 * half) * IMG; vf = (v[sel] - (wy - half)) / (2 * half) * IMG
             zb = np.full((IMG, IMG), np.inf)
             for du in (0.0, 1.0):
                 for dv in (0.0, 1.0):
@@ -176,18 +354,20 @@ class RealRowDataset(torch.utils.data.Dataset):
 
         # photograph: the 40 deg window, padded with background, white background -> black
         im = np.asarray(Image.open(pathlib.Path(d) / f['photo']).convert('RGB'))
-        H, W = im.shape[:2]; r0, c0 = int(round(cy - half)), int(round(cx - half)); n = int(round(2 * half))
-        canvas = np.full((n, n, 3), 255, np.uint8)
+        H, W = im.shape[:2]; r0, c0 = int(round(wy - half)), int(round(wx - half)); n = int(round(2 * half))
+        canvas = np.full((n, n, 3), 255 if white_bg else 0, np.uint8)
         ys, xs_ = slice(max(0, r0), min(H, r0 + n)), slice(max(0, c0), min(W, c0 + n))
         canvas[ys.start - r0:ys.stop - r0, xs_.start - c0:xs_.stop - c0] = im[ys, xs_]
-        canvas[(canvas >= BG_THRESH).all(-1)] = 0
+        if white_bg:
+            canvas[(canvas >= BG_THRESH).all(-1)] = 0
         if self.rgb_gain is not None:
             canvas = np.clip(canvas.astype(np.float32) * self.rgb_gain, 0, 255).astype(np.uint8)
         rgb = self.tf(Image.fromarray(canvas))
 
-        info = dict(layout=layout, row=rid, stop=stop, target=target, height=float(tp['height_m']), leaves=int(tp.get('leaves') or -1),
+        info = dict(layout=layout, row=rid, stop=stop, plant=plant, target=target, height=height, leaves=leaves,
                     occ_frac=occ, scale=scale, n_scene_visible=int(vis_scene.sum()), n_target_visible=int(vis_target.sum()),
-                    plants_in_window=int(len(np.unique(lab[win]))), cam_height=float(f['camera_height_m']))
+                    plants_in_window=int(len(np.unique(lab[win]))), cam_height=float(f['camera_height_m']), window='plant' if self.field else (self.sorghum_window or self.sp['window']),
+                    leaf_raw=leaf_raw, leaf_zenith=leaf_zen)
         out = (rgb, torch.from_numpy(dep)[None], torch.from_numpy(pin.astype(np.float32)),
                torch.zeros(self.sp['tokens'], self.sp['params']), torch.zeros(self.sp['tokens']), torch.from_numpy(pgt.astype(np.float32)))
         if self.with_targets:
