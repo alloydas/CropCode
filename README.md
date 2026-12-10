@@ -1,7 +1,7 @@
 # CropCode
 
 Training and testing code for **CropCode: Inverse Procedural Modeling of Occluded Row Crop Geometry from
-Sparse Multimodal Field Observations** (CVPR 2027 submission).
+Sparse Multimodal Field Observations**.
 
 CropCode is one multimodal masked autoencoder over four streams of a plant: an image, a depth image, a
 point cloud and the procedural parameters that generated the plant. Any subset of the streams can be
